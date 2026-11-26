@@ -1,4 +1,6 @@
 {
+  "config_url": "http://portal/the-clock/api/config",
+
   "theme": "fall",
 
   "overall_brightness": 0.7,

@@ -27,7 +27,7 @@ Escape or `q` quits.
 | `--screenshot OUT.png` | render one frame to a PNG and exit |
 | `--at HH:MM` | with `--screenshot`, pretend it is that time |
 | `--alerts weight=alarm,plants=warn` | with `--screenshot`, force alert icons on |
-| `--selftest` | probe every configured endpoint once, print the results, exit |
+| `--selftest` | probe the portal, when `config_url` is set, and every configured endpoint once, print the results, exit |
 | `-v` | debug logging |
 
 Warnings and errors go to the console and to a size-capped `error.log`
@@ -36,9 +36,10 @@ written once per poll.
 
 ## Configuration
 
-Settings are loaded from `config.json`. Every key is optional; anything missing
-falls back to the default below. Problems are reported all at once at startup
-rather than one crash at a time.
+Settings are loaded from `config.json`, or from the portal when `config.json`
+names one, as described under From the portal below. Every key is optional;
+anything missing falls back to the default below. Problems are reported all at
+once at startup rather than one crash at a time.
 
 ### Appearance
 
@@ -257,7 +258,8 @@ window. The per-element night brightness settings already do that job for free.
 "night_dim": { "enabled": true, "start": "01:00", "end": "06:00", "brightness": 0.35 }
 ```
 
-Re-run the analysis after changing anything. It needs numpy and Pillow, which
+Re-run the analysis after changing anything. With `config_url` set, it reads
+the portal's config first, as the clock does. It needs numpy and Pillow, which
 the clock itself does not:
 
 ```bash
@@ -289,6 +291,47 @@ missing or stale, that element is simply not drawn.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `net_timeout` | `4` | socket timeout for temperature and weather |
+
+### From the portal
+
+When `config.json` sets `config_url`, the clock takes its config from the
+portal module at http://portal/the-clock/, whose page is where it is edited:
+
+```json
+"config_url": "http://portal/the-clock/api/config"
+```
+
+The rest of `config.json` stays in place, and the clock falls back on it last.
+At startup the clock tries the portal first, then `config.portal.json`, and
+then `config.json` itself. The middle file is a copy of the last portal config
+that reached the screen, saved beside `config.json`. The clock shows it when
+the portal is down or its config names a theme this machine lacks. Without
+`config_url`, the clock reads only `config.json`, the way it always has.
+
+Once running, the clock long-polls the portal and applies new versions, called
+revs, without restarting. It waits for the edits to pause for 2 seconds, so
+several sliders set in a row are applied together. During steady editing it
+stops waiting after about 20 seconds and applies the newest rev. A rev the clock
+cannot show is refused, and the last good one stays on the screen. A rev that
+changes `screen_width` or `screen_height` makes the clock exit with code 4, and
+its systemd service on the Pi, which restarts it on failure, brings it back at
+the new size.
+
+The clock reports to the portal at startup, after each change, and once a
+minute. Each report names the rev on the screen and its source. It also gives
+the problems the clock corrected, any rev it refused, and the themes it has art
+for, which it finds only at startup. The page displays the report and builds
+its theme list from it.
+
+With `config_url` set, `--selftest` also checks that the portal answers. The
+script `tools/burnin_report.py` reads the portal's config first, as the clock
+does, so its results follow the portal.
+
+The portal module is in `~/projects/home/portal-the-clock`, and its README
+documents the page and the API. Its `the_clock/schema.py` checks every change
+against the keys this Configuration section documents, so when the clock gains
+or loses a key, the schema has to change as well. Otherwise the portal will
+refuse the new key or keep accepting the old one.
 
 ## Cost
 

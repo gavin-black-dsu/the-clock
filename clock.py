@@ -26,14 +26,17 @@ import math
 import os
 import pathlib
 import random
+import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, NamedTuple, Sequence
 
 import pygame
 from astral import LocationInfo, moon
@@ -441,18 +444,36 @@ def _parse_night_dim(data: dict, problems: list) -> NightDim:
     )
 
 
-def load_config(path: pathlib.Path) -> Config:
-    """Parse config.json, reporting every problem at once rather than dying on the first."""
-    problems: list[str] = []
+def read_config(path: pathlib.Path) -> dict:
+    """config.json as it is on disk, or {} when there is none."""
     try:
         data = json.loads(path.read_text())
     except FileNotFoundError:
         log.warning("config: %s not found, using defaults", path)
-        data = {}
+        return {}
     except json.JSONDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: top level must be an object")
+    return data
+
+
+def load_config(path: pathlib.Path) -> Config:
+    """The config the clock tries first (see current_config), every problem in it
+    logged at once rather than dying on the first."""
+    cfg, problems = parse_config(current_config(path).data)
+    for p in problems:
+        log.warning("config: %s", p)
+    return cfg
+
+
+def parse_config(data: dict) -> tuple[Config, list[str]]:
+    """A Config from parsed JSON, plus every problem that had to be fixed on the way: a bad
+    value gets its default or is clamped, so none of them is fatal.  A missing theme is,
+    but that only shows when Assets loads it."""
+    if not isinstance(data, dict):
+        raise ConfigError("the config's top level must be an object")
+    problems: list[str] = []
 
     def num(key, default, cast=float):
         if key not in data:
@@ -511,9 +532,7 @@ def load_config(path: pathlib.Path) -> Config:
         drift=_parse_drift(data, problems),
         night_dim=_parse_night_dim(data, problems),
     )
-    for p in problems:
-        log.warning("config: %s", p)
-    return cfg
+    return cfg, problems
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -594,7 +613,9 @@ MAX_BODY = 512 * 1024
 class Reading:
     """One published value.  Frozen, so the render thread can never see a torn read."""
     value: Any = None
-    fetched_at: float = float("-inf")   # time.monotonic() of the last SUCCESS
+    # time.monotonic() of the last SUCCESS, or before the first one, of when the
+    # poller started: a `when_stale` alert counts its silence from here
+    fetched_at: float = float("-inf")
     ok: bool = False
     disabled: bool = False
     error: str = ""
@@ -668,11 +689,15 @@ class Poller(threading.Thread):
 
     def __init__(self, key: str, url: str, period: float, timeout: float,
                  parse: Callable[[str], Any], store: Store, stop: threading.Event,
-                 start_delay: float = 0.0):
+                 start_delay: float = 0.0, reads: tuple = ()):
         super().__init__(name=f"poll-{key}", daemon=True)
         self.key, self.url, self.period, self.timeout = key, url, period, timeout
         self.parse, self.store, self.stop = parse, store, stop
         self.start_delay = start_delay
+        # Everything that decides what this poller fetches and how it reads the
+        # answer.  Two pollers with the same signature are interchangeable, so a
+        # config change keeps the running one (see Pollers).
+        self.signature = (url, period, timeout, *reads)
         self._fails = 0
         self._down_since = 0.0
 
@@ -683,6 +708,8 @@ class Poller(threading.Thread):
             if value is None:
                 raise ValueError("endpoint returned nothing usable")
         except Exception as exc:                    # noqa: BLE001 - a poller must never die
+            if self.stop.is_set():                  # replaced while it was fetching
+                return 0.0
             permanent = (isinstance(exc, urllib.error.HTTPError)
                          and exc.code in PERMANENT_CODES)
             self._fails += 1
@@ -696,6 +723,8 @@ class Poller(threading.Thread):
                 return 3600.0                       # a 404 will not fix itself in 30 s
             return max(self.period, min(900.0, 5.0 * 2 ** min(self._fails, 8)))
 
+        if self.stop.is_set():                      # the store belongs to its successor now
+            return 0.0
         if self._fails:
             log.info("%s: recovered after %d failure(s), %.0fs down",
                      self.key, self._fails, time.monotonic() - self._down_since)
@@ -715,9 +744,11 @@ class Poller(threading.Thread):
             self.stop.wait(delay * random.uniform(0.9, 1.1))
 
 
-def build_pollers(cfg: Config, store: Store, stop: threading.Event) -> list[Poller]:
-    """One poller per configured endpoint, started staggered so snek never sees a burst."""
-    specs: list[tuple[str, str, float, float, Callable[[str], Any]]] = []
+def build_pollers(cfg: Config, store: Store,
+                  stop: threading.Event | None = None) -> list[Poller]:
+    """One poller per configured endpoint, started staggered so snek never sees a burst.
+    Without `stop`, each gets an Event of its own, so it can be stopped on its own."""
+    specs: list[tuple[str, str, float, float, Callable[[str], Any], tuple]] = []
 
     def extract(text: str, field: str) -> Any:
         """Pull a value out of whatever shape the endpoint answers with: a JSON
@@ -738,8 +769,10 @@ def build_pollers(cfg: Config, store: Store, stop: threading.Event) -> list[Poll
         value = extract(text, cfg.weather_field)
         return None if value is None else str(value)
 
-    specs.append(("temp", cfg.temp_endpoint, cfg.temp_period, cfg.net_timeout, parse_temp))
-    specs.append(("weather", cfg.weather_endpoint, cfg.weather_period, cfg.net_timeout, parse_weather))
+    specs.append(("temp", cfg.temp_endpoint, cfg.temp_period, cfg.net_timeout, parse_temp,
+                  (cfg.temp_field,)))
+    specs.append(("weather", cfg.weather_endpoint, cfg.weather_period, cfg.net_timeout,
+                  parse_weather, (cfg.weather_field,)))
 
     for spec in cfg.alerts.items:
         def parse_alert(text: str, spec: AlertSpec = spec) -> str:
@@ -759,12 +792,271 @@ def build_pollers(cfg: Config, store: Store, stop: threading.Event) -> list[Poll
                 raise ValueError(f"unrecognised status {token!r} — add it to "
                                  f"alerts.items[{spec.id}].values")
             return severity
-        specs.append((f"alert:{spec.id}", spec.endpoint, spec.period, spec.timeout, parse_alert))
+        specs.append((f"alert:{spec.id}", spec.endpoint, spec.period, spec.timeout, parse_alert,
+                      (spec.path, tuple(sorted(spec.values.items())))))
 
     pollers = []
-    for i, (key, url, period, timeout, parse) in enumerate(specs):
-        pollers.append(Poller(key, url, period, timeout, parse, store, stop, start_delay=1.5 * i))
+    for i, (key, url, period, timeout, parse, reads) in enumerate(specs):
+        pollers.append(Poller(key, url, period, timeout, parse, store,
+                              stop if stop is not None else threading.Event(),
+                              start_delay=1.5 * i, reads=reads))
     return pollers
+
+
+class Pollers:
+    """The running pollers, one per endpoint.  update() keeps each one whose signature is
+    unchanged, so a config change refetches only the endpoints it actually touched."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self._running: dict[str, Poller] = {}
+
+    def update(self, cfg: Config) -> None:
+        old, self._running = self._running, {}
+        for poller in build_pollers(cfg, self.store):
+            prev = old.pop(poller.key, None)
+            if prev is not None and prev.signature == poller.signature:
+                self._running[poller.key] = prev
+                continue
+            if prev is not None:
+                prev.stop.set()
+            # Nothing heard from this endpoint yet, and what an old one said is not an
+            # answer from this one.
+            self.store.put(poller.key, Reading(fetched_at=time.monotonic()))
+            self._running[poller.key] = poller
+            poller.start()
+        for prev in old.values():                   # endpoints no longer in the config
+            prev.stop.set()
+
+    def stop_all(self) -> None:
+        for poller in self._running.values():
+            poller.stop.set()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  PORTAL  —  the config from http://portal/the-clock/, and the report back
+# ═══════════════════════════════════════════════════════════════════════════
+
+class Candidate(NamedTuple):
+    """A config the clock could run, and where it came from."""
+    source: str                 # "portal", "saved" (the last portal config that worked) or "file"
+    rev: int | None             # the portal's rev; None for the config file
+    data: dict
+
+
+def describe(cand: Candidate) -> str:
+    return {"portal": f"rev {cand.rev} from the portal",
+            "saved": f"the saved copy of rev {cand.rev}"}.get(cand.source, "the config file")
+
+
+def config_url(local: dict) -> str:
+    return str(local.get("config_url") or "").strip()
+
+
+def saved_path(path: pathlib.Path) -> pathlib.Path:
+    """Where the last portal config that worked is kept: config.json -> config.portal.json."""
+    return path.with_name(f"{path.stem}.portal.json")
+
+
+def read_saved(path: pathlib.Path) -> Candidate | None:
+    try:
+        doc = json.loads(path.read_text())
+        return Candidate("saved", int(doc["rev"]), dict(doc["config"]))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("config: ignoring %s (%s)", path, exc)
+        return None
+
+
+def write_saved(path: pathlib.Path, cand: Candidate) -> None:
+    """Keep a portal config that worked, for a start with the portal out of reach.  Written
+    to a temporary file and renamed over the old one, so a power cut leaves one whole copy."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"rev": cand.rev, "saved_at": iso_now(), "config": cand.data}, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("config: cannot save %s (%s)", path, exc)
+
+
+def fetch_config(url: str, rev: int | None = None, wait: float = 0.0,
+                 timeout: float = 5.0) -> dict:
+    """The portal's {rev, config, updated_at}.  With `rev`, the portal holds the answer for
+    up to `wait` seconds, until its rev differs from that one."""
+    if rev is not None:
+        url += ("&" if "?" in url else "?") + urllib.parse.urlencode({"rev": rev, "wait": wait})
+    doc = json.loads(http_get_text(url, timeout))
+    if not (isinstance(doc, dict) and isinstance(doc.get("rev"), int)
+            and isinstance(doc.get("config"), (dict, type(None)))):
+        raise ValueError("the answer is not a config from the-clock's portal module")
+    return doc
+
+
+def http_put_json(url: str, doc: Any, timeout: float) -> None:
+    req = urllib.request.Request(url, data=json.dumps(doc).encode(), method="PUT",
+                                 headers={"Content-Type": "application/json"})
+    with _OPENER.open(req, timeout=timeout) as resp:
+        resp.read(MAX_BODY)
+
+
+def config_candidates(local: dict, path: pathlib.Path) -> tuple[list[Candidate], int | None]:
+    """The configs to try, best first, and the portal's rev if it answered.  Without a
+    config_url that is the config file alone.  With one, it is the portal's config, then the
+    saved copy of the last one that worked, then the file, so a portal that is down, or a
+    rev the clock cannot show, still leaves something on the screen."""
+    url = config_url(local)
+    if not url:
+        return [Candidate("file", None, local)], None
+    out, portal_rev = [], None
+    try:
+        got = fetch_config(url)
+    except Exception as exc:                        # noqa: BLE001 - any failure means "next"
+        log.warning("config: cannot reach %s (%s)", url, exc)
+    else:
+        portal_rev = got["rev"]
+        if got["config"] is None:
+            log.info("config: the portal has no config yet; using %s", path.name)
+        else:
+            out.append(Candidate("portal", got["rev"], got["config"]))
+    saved = read_saved(saved_path(path))
+    if saved is not None:
+        out.append(saved)
+    out.append(Candidate("file", None, local))
+    return out, portal_rev
+
+
+def current_config(path: pathlib.Path) -> Candidate:
+    """The config the clock tries first: for the tools, which want what the screen shows
+    rather than what the config file says.  The clock also passes over one it cannot show,
+    such as a rev naming a missing theme, and this does not."""
+    return config_candidates(read_config(path), path)[0][0]
+
+
+def iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def code_version() -> str:
+    """The commit this is running, like 7f83691, with -dirty when files have been edited."""
+    try:
+        r = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=BASE_DIR,
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip()
+
+
+def installed_themes() -> list[str]:
+    try:
+        return sorted(p.name for p in IMAGES_ROOT.iterdir() if (p / "day").is_dir())
+    except OSError:
+        return []
+
+
+class Reporter(threading.Thread):
+    """Tells the portal what the clock is doing: the rev it shows and where that came from,
+    the problems it fixed, a rev it could not use, and the themes it has.  Sent at start,
+    after every config change, and once a minute, which is how the page knows it is alive."""
+
+    EVERY = 60.0
+
+    def __init__(self, url: str, stop: threading.Event):
+        super().__init__(name="report", daemon=True)
+        self.url, self.stop = url, stop
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._report: dict[str, Any] = {
+            "host": socket.gethostname(), "version": code_version(), "started_at": iso_now(),
+            "applied": None, "problems": [], "rejected": None, "themes": installed_themes()}
+
+    def update(self, **fields: Any) -> None:
+        with self._lock:
+            self._report.update(fields)
+        self._wake.set()
+
+    def run(self) -> None:
+        fails = 0
+        while not self.stop.is_set():
+            self._wake.clear()
+            with self._lock:
+                report = dict(self._report)
+            try:
+                http_put_json(self.url, report, timeout=10.0)
+            except Exception as exc:                # noqa: BLE001 - never worth stopping for
+                fails += 1
+                # A portal restart costs one report; only a second failure is news.
+                log.log(logging.WARNING if fails > 1 else logging.INFO,
+                        "report: %s (%s)", exc, self.url)
+            else:
+                fails = 0
+            self._wake.wait(self.EVERY)
+
+
+class ConfigWatcher(threading.Thread):
+    """Long-polls the portal for a rev other than the newest one seen, waits until the edits
+    stop for a moment, then sets `reload` for the main loop, which collects the config with
+    take().  A quick run of edits on the page, such as several sliders set in a row, saves
+    a rev for each, and only the last one is applied.  With no rev seen, because the portal was out of reach at start, its
+    first answer counts as a change."""
+
+    WAIT = 25.0                 # how long the portal holds a long-poll
+    SETTLE = 2.0                # quiet needed after a change before it is applied
+
+    def __init__(self, url: str, rev: int | None, stop: threading.Event):
+        super().__init__(name="config", daemon=True)
+        self.url, self.rev, self.stop = url, rev, stop
+        self.reload = threading.Event()
+        self._lock = threading.Lock()
+        self._pending: Candidate | None = None
+
+    def take(self) -> Candidate | None:
+        with self._lock:
+            pending, self._pending = self._pending, None
+        return pending
+
+    def _next(self) -> dict:
+        if self.rev is None:
+            got = fetch_config(self.url)
+        else:
+            got = fetch_config(self.url, self.rev, self.WAIT, timeout=self.WAIT + 10)
+        for _ in range(10):                         # ...or about 20 s of steady editing
+            if got["rev"] == self.rev:
+                break
+            newer = fetch_config(self.url, got["rev"], self.SETTLE, timeout=self.SETTLE + 10)
+            if newer["rev"] == got["rev"]:
+                break
+            got = newer
+        return got
+
+    def run(self) -> None:
+        fails = 0
+        while not self.stop.is_set():
+            try:
+                got = self._next()
+            except Exception as exc:                # noqa: BLE001 - keep watching regardless
+                fails += 1
+                # A portal restart drops every long-poll once; only a second failure is news.
+                log.log(logging.WARNING if fails > 1 else logging.INFO,
+                        "config: %s (%s)", exc, self.url)
+                self.stop.wait(min(300.0, 5.0 * 2 ** min(fails, 6)))
+                continue
+            if fails:
+                log.info("config: %s answers again", self.url)
+                fails = 0
+            if got["rev"] == self.rev:
+                continue
+            self.rev = got["rev"]
+            if got["config"] is None:
+                log.warning("config: the portal has no config now; keeping this one")
+                continue
+            with self._lock:
+                self._pending = Candidate("portal", got["rev"], got["config"])
+            self.reload.set()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1399,7 +1691,6 @@ class Clock:
         # spread it.  Reading the wall clock once keeps the path continuous
         # across restarts without exposing it to a later NTP step.
         self._t0 = time.monotonic() - time.time()
-        self._started = time.monotonic()
         err = check_subpixel()
         if err > 4.0:
             log.warning("sub-pixel blending is inexact on this SDL build (worst error "
@@ -1429,9 +1720,11 @@ class Clock:
         out = []
         for spec in self.cfg.alerts.items:
             reading = snap.get(f"alert:{spec.id}")
-            if reading is not None and reading.fresh(spec.stale_after, mono):
+            if reading is None:
+                continue                                   # no poller has started for it
+            if reading.fresh(spec.stale_after, mono):
                 sev = str(reading.value)
-            elif spec.enabled and spec.when_stale and mono - self._started > spec.stale_after:
+            elif spec.enabled and spec.when_stale and mono - reading.fetched_at > spec.stale_after:
                 sev = spec.when_stale                      # no good reading for stale_after
             else:
                 continue
@@ -1617,13 +1910,14 @@ class Clock:
     # -- main loop ----------------------------------------------------------
     GIVE_UP_AFTER = 60          # consecutive failing ticks
 
-    def run(self, stop: threading.Event) -> bool:
-        """Drive the display until `stop`.  Returns True on a clean exit, False
-        if it gave up because something kept failing — `main` turns that into a
-        non-zero status so `Restart=on-failure` actually restarts it."""
+    def run(self, stop: threading.Event, reload: threading.Event | None = None) -> bool:
+        """Drive the display until `stop`, or until `reload` says a new config is
+        waiting.  Returns True on a clean exit, False if it gave up because
+        something kept failing — `main` turns that into a non-zero status so
+        `Restart=on-failure` actually restarts it."""
         pyclock = pygame.time.Clock()
         broken = 0
-        while not stop.is_set():
+        while not stop.is_set() and not (reload is not None and reload.is_set()):
             try:
                 self._tick(stop)
             except pygame.error as exc:
@@ -1719,10 +2013,20 @@ def init_display(cfg: Config, windowed: bool,
     return screen, logical
 
 
-def selftest(cfg: Config) -> int:
-    """Hit every configured endpoint once and report.  Never touches the display."""
+def selftest(cfg: Config, url: str = "") -> int:
+    """Hit the config URL and every configured endpoint once and report.  Never touches
+    the display."""
     store, stop = Store(), threading.Event()
     rc = 0
+    if url:
+        t0 = time.monotonic()
+        try:
+            got = fetch_config(url)
+            print(f"  {'config':22s} OK    rev {got['rev']}  "
+                  f"({(time.monotonic()-t0)*1000:.0f} ms)  {url}")
+        except Exception as exc:                       # noqa: BLE001
+            rc = 1
+            print(f"  {'config':22s} FAIL  {type(exc).__name__}: {exc}  {url}")
     for poller in build_pollers(cfg, store, stop):
         if not poller.url:
             print(f"  {poller.key:22s} (not configured)")
@@ -1755,14 +2059,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     setup_logging(args.verbose)
     try:
-        cfg = load_config(args.config)
+        local = read_config(args.config)
+        url = config_url(local)
+        candidates, portal_rev = config_candidates(local, args.config)
+        cfg, problems = parse_config(candidates[0].data)
     except ConfigError as exc:
         log.error("%s", exc)
         return 2
 
     if args.selftest:
-        print(f"theme {cfg.theme}, {len(cfg.alerts.items)} alert(s)")
-        return selftest(cfg)
+        print(f"theme {cfg.theme}, {len(cfg.alerts.items)} alert(s), "
+              f"config from {describe(candidates[0])}")
+        return selftest(cfg, url)
 
     headless = bool(args.screenshot)
     try:
@@ -1770,30 +2078,94 @@ def main(argv: Sequence[str] | None = None) -> int:
     except pygame.error as exc:
         log.error("cannot open a display: %s", exc)
         return 2
+    opened = (cfg.screen_w, cfg.screen_h)
 
+    # The first candidate the clock can actually show wins: a portal rev that
+    # names a theme this machine lacks falls back instead of failing every
+    # restart until someone fixes the portal.
     store = Store()
-    stop = threading.Event()
-    try:
-        clock = Clock(cfg, screen, store, logical)
-    except ConfigError as exc:
-        log.error("%s", exc)
+    rejected = None
+    for cand in candidates:
+        try:
+            cfg, problems = parse_config(cand.data)
+            clock = Clock(cfg, screen, store, logical)
+            break
+        except ConfigError as exc:
+            log.error("config: %s is unusable: %s", describe(cand), exc)
+            if cand.source == "portal":
+                rejected = {"rev": cand.rev, "error": str(exc), "at": iso_now()}
+    else:
         return 2
+    for p in problems:
+        log.warning("config: %s", p)
+    if url:
+        log.info("config: showing %s", describe(cand))
 
     if args.screenshot:
         _screenshot(clock, store, args)
         return 0
 
-    for poller in build_pollers(cfg, store, stop):
-        poller.start()
-    clean = True
+    stop = threading.Event()
+    pollers = Pollers(store)
+    pollers.update(cfg)
+    watcher = None
+    if url:
+        if cand.source == "portal":
+            write_saved(saved_path(args.config), cand)
+        reporter = Reporter(urllib.parse.urljoin(url, "status"), stop)
+        reporter.update(applied=_applied(cand, cfg), problems=problems, rejected=rejected)
+        reporter.start()
+        watcher = ConfigWatcher(url, portal_rev, stop)
+        watcher.start()
+
+    code = 0
     try:
-        clean = clock.run(stop)
+        while True:
+            if not clock.run(stop, watcher.reload if watcher else None):
+                code = 3
+                break
+            if stop.is_set():
+                break
+            watcher.reload.clear()                  # before take(), so a newer rev is not lost
+            new = watcher.take()
+            if new is None:
+                continue
+            new_cfg, problems = parse_config(new.data)
+            # The same settings from somewhere else, such as the portal back after an outage
+            # at start, keep the Clock already on the screen.
+            if new.data != cand.data:
+                if (new_cfg.screen_w, new_cfg.screen_h) != opened:
+                    log.warning("config: rev %s changes the screen size; exiting so the "
+                                "service restarts the clock with it", new.rev)
+                    code = 4
+                    break
+                try:
+                    clock = Clock(new_cfg, screen, store, logical)
+                except ConfigError as exc:
+                    log.error("config: rev %s is unusable, still showing %s: %s",
+                              new.rev, describe(cand), exc)
+                    reporter.update(rejected={"rev": new.rev, "error": str(exc),
+                                              "at": iso_now()})
+                    continue
+            for p in problems:
+                log.warning("config: %s", p)
+            cfg, cand = new_cfg, new
+            pygame.display.set_caption(f"Image Clock - theme: {cfg.theme}")
+            pollers.update(cfg)
+            write_saved(saved_path(args.config), cand)
+            reporter.update(applied=_applied(cand, cfg), problems=problems, rejected=None)
+            log.info("config: showing %s", describe(cand))
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        pollers.stop_all()
         pygame.quit()
-    return 0 if clean else 3
+    return code
+
+
+def _applied(cand: Candidate, cfg: Config) -> dict:
+    return {"rev": cand.rev, "source": cand.source, "at": iso_now(), "theme": cfg.theme}
 
 
 def _screenshot(clock: Clock, store: Store, args) -> None:
